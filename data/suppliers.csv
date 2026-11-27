@@ -1,0 +1,12 @@
+supplier_id,supplier_name,country,risk_tier,risk_reason,on_time_delivery_pct
+SUP-01,Hoshino Silicon KK,Japan,LOW,No active risk,96
+SUP-02,Taoyuan Epi Wafer Co.,Taiwan,LOW,No active risk,94
+SUP-03,Hanbit Materials Co.,Korea,LOW,No active risk,95
+SUP-04,Alpes Substrates SA,France,MEDIUM,Single source for SOI wafers,90
+SUP-05,Minato Resist Co.,Japan,MEDIUM,Single source for photoresists,93
+SUP-06,Bluebonnet Chemical Co.,USA,LOW,No active risk,97
+SUP-07,Hsinchu Mask Works,Taiwan,LOW,No active risk,92
+SUP-08,Mesa Target Metals Inc.,USA,LOW,No active risk,95
+SUP-09,Osaka Advanced Materials,Japan,LOW,No active risk,94
+SUP-10,Rhein Precursor GmbH,Germany,MEDIUM,Single source for hafnium precursor,89
+SUP-11,Pinnacle Polishing Inc.,USA,LOW,No active risk,96

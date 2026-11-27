@@ -1,0 +1,17 @@
+material_id,description,material_group,demand_type,unit_of_measure,supplier_id,lead_time_days,unit_cost_usd,lot_size,shelf_life_days,critical,usage_per_wafer,current_safety_stock,qc_hold_days
+FC-001,300mm prime wafer,Wafers,Steady,EA,SUP-01,84,120.0,25,,Y,0.7,3000,2
+FC-002,300mm epitaxial wafer,Wafers,Steady,EA,SUP-02,98,250.0,25,,Y,0.3,1000,2
+FC-003,Test / monitor wafer,Wafers,Steady,EA,SUP-03,42,30.0,25,,N,0.05,150,0
+FC-004,SOI wafer (specialty),Wafers,Custom,EA,SUP-04,112,500.0,25,,N,,0,2
+FC-005,ArF photoresist,Lithography,Steady,L,SUP-05,84,1800.0,4,180,Y,0.002,20,5
+FC-006,KrF photoresist,Lithography,Steady,L,SUP-05,56,600.0,4,270,Y,0.003,30,5
+FC-007,Developer (TMAH),Lithography,Steady,L,SUP-06,14,8.0,200,,N,0.15,1500,3
+FC-008,Photomask,Lithography,Custom,EA,SUP-07,42,80000.0,1,,Y,,0,3
+FC-009,Copper sputtering target,Deposition,Wear,EA,SUP-08,49,15000.0,1,,Y,0.0002,4,0
+FC-010,Tantalum sputtering target,Deposition,Wear,EA,SUP-09,98,25000.0,1,,Y,0.00015,3,0
+FC-011,Titanium sputtering target,Deposition,Wear,EA,SUP-08,42,8000.0,1,,N,0.0002,2,0
+FC-012,ALD precursor (hafnium),Deposition,Steady,KG,SUP-10,84,3000.0,1,365,Y,0.0001,5,5
+FC-013,Copper CMP slurry,CMP,Steady,L,SUP-06,35,25.0,200,180,Y,0.4,4000,3
+FC-014,Oxide (ceria) CMP slurry,CMP,Steady,L,SUP-09,49,40.0,200,120,N,0.3,3000,3
+FC-015,CMP polishing pad,CMP,Wear,EA,SUP-11,42,600.0,10,,Y,0.001,30,0
+FC-016,Pad conditioner disc,CMP,Wear,EA,SUP-03,21,300.0,10,,N,0.0005,10,0
