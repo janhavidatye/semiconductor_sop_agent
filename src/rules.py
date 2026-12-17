@@ -23,6 +23,15 @@ Rule 2: safety stock targets
   CUSTOM items get no safety stock. Every other item gets at least 1 week of use.
   Pieces (EA) are rounded UP to whole numbers; litres to 1 decimal; kg to 3.
 
+Rule 3: shelf-life cap (expiring materials only)
+  Everything on the shelf after a delivery (safety stock + one typical order)
+  must be usable before the newest batch expires.
+    usable shelf life = shelf life - QC hold days (stock on hold cannot be used)
+    cap (weeks of use) = usable shelf life in weeks x 80% - one typical order (3 weeks)
+  If the Rule 2 target is above the cap, the cap wins. If that leaves less than
+  the 1-week minimum, the cap still wins and a WARNING is raised for a planner.
+  (Shelf life will also limit order sizes in Rule 5.)
+
 Run to see the current results:
   python src/rules.py
 """
@@ -42,6 +51,9 @@ SAFETY_STOCK_PCT = {          # % of lead-time demand, by class row and supplier
     ("TOP_VOLUME", "LOW"): 0.25, ("TOP_VOLUME", "MEDIUM"): 0.40, ("TOP_VOLUME", "HIGH"): 0.60,
     ("TAIL", "LOW"):       0.20, ("TAIL", "MEDIUM"):       0.35, ("TAIL", "HIGH"):       0.50,
 }
+
+SHELF_LIFE_MARGIN = 0.80      # plan to use stock by 80% of its usable shelf life
+TYPICAL_ORDER_WEEKS = 3.0     # one typical order = 3 weeks of use
 
 CUSTOM, TOP_VOLUME, TAIL = "CUSTOM", "TOP_VOLUME", "TAIL"
 DECIMALS = {"EA": 0, "L": 1, "KG": 3}
@@ -98,6 +110,29 @@ def safety_stock_target(mat_class, critical, risk_tier, normal_weekly_use, lead_
             "lead_time_demand": lead_time_demand, "weeks_of_cover": cover}
 
 
+# ---------- Rule 3: shelf-life cap ----------
+def apply_shelf_life_cap(target, unit, normal_weekly_use, shelf_life_days, qc_hold_days):
+    """
+    Returns {"final", "cap", "cap_weeks", "capped", "warning"} for one material.
+    Materials that do not expire (shelf_life_days is None) are never capped.
+    """
+    if not shelf_life_days:
+        return {"final": target, "cap": None, "cap_weeks": None, "capped": False, "warning": False}
+
+    usable_weeks = (shelf_life_days - (qc_hold_days or 0)) / 7
+    cap_weeks = max(0.0, usable_weeks * SHELF_LIFE_MARGIN - TYPICAL_ORDER_WEEKS)
+    cap = cap_weeks * normal_weekly_use
+    if unit == "EA":
+        cap = math.floor(cap + 1e-9)            # a maximum: round DOWN for whole pieces
+    else:
+        cap = math.floor(cap * 10 ** DECIMALS[unit] + 1e-9) / 10 ** DECIMALS[unit]
+
+    if target <= cap:
+        return {"final": target, "cap": cap, "cap_weeks": cap_weeks, "capped": False, "warning": False}
+    warning = cap < MIN_COVER_WEEKS * normal_weekly_use
+    return {"final": cap, "cap": cap, "cap_weeks": cap_weeks, "capped": True, "warning": warning}
+
+
 def load_normal_weekly_use(conn, as_of):
     """Average weekly use over the NORMAL_USE_WEEKS weeks before `as_of`."""
     start = (as_of - timedelta(weeks=NORMAL_USE_WEEKS)).isoformat()
@@ -112,11 +147,12 @@ def load_material_info(conn):
     """Critical flag, lead time, unit, current safety stock and supplier risk tier per material."""
     rows = conn.execute(
         "SELECT m.material_id, m.critical, m.lead_time_days, m.unit_of_measure, "
-        "m.current_safety_stock, s.risk_tier "
+        "m.current_safety_stock, s.risk_tier, m.shelf_life_days, m.qc_hold_days "
         "FROM materials m JOIN suppliers s USING (supplier_id);"
     ).fetchall()
     return {r[0]: {"critical": r[1], "lead_time_days": r[2], "unit": r[3],
-                   "current_safety_stock": r[4], "risk_tier": r[5]} for r in rows}
+                   "current_safety_stock": r[4], "risk_tier": r[5],
+                   "shelf_life_days": r[6], "qc_hold_days": r[7]} for r in rows}
 
 
 def load_weekly_use(conn, as_of):
@@ -170,3 +206,17 @@ if __name__ == "__main__":
         print(f"  {mat}  {names[mat]:<28} {i['risk_tier']:<7} {ss['row']:<10} "
               f"{ss['pct'] * 100:>4.0f}% {ss['target']:>9} {i['unit']:<2} {ss['weeks_of_cover']:>4.1f} wk "
               f"{cur:>10g}  {change}")
+
+    # Rule 3
+    print(f"\nShelf-life cap (expiring materials only):\n")
+    print(f"  {'Material':<36} {'Shelf':>6} {'Rule 2 target':>14} {'Cap':>14}  Result")
+    for mat in sorted(result):
+        i = info[mat]
+        if not i["shelf_life_days"]:
+            continue
+        ss = safety_stock_target(result[mat]["class"], i["critical"], i["risk_tier"],
+                                 use[mat], i["lead_time_days"], i["unit"])
+        cap = apply_shelf_life_cap(ss["target"], i["unit"], use[mat], i["shelf_life_days"], i["qc_hold_days"])
+        outcome = "CAPPED" + (" + WARNING" if cap["warning"] else "") if cap["capped"] else "under cap"
+        print(f"  {mat}  {names[mat]:<28} {i['shelf_life_days']:>4} d "
+              f"{ss['weeks_of_cover']:>8.1f} weeks {cap['cap_weeks']:>8.1f} weeks  {outcome}")
