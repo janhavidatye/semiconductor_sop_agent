@@ -1,0 +1,10 @@
+change_id,supplier_id,change_date,old_tier,new_tier,reason
+TC-001,SUP-05,2027-02-15,MEDIUM,HIGH,Earthquake alert near photoresist plant
+TC-002,SUP-05,2027-04-05,HIGH,MEDIUM,"Plant inspection completed, output restored"
+TC-003,SUP-03,2027-05-10,LOW,MEDIUM,Port strike in Busan
+TC-004,SUP-03,2027-06-14,MEDIUM,LOW,Port strike resolved
+TC-005,SUP-02,2027-07-19,LOW,HIGH,Typhoon disrupts port operations in Taiwan
+TC-006,SUP-02,2027-08-23,HIGH,LOW,Port operations back to normal
+TC-007,SUP-10,2027-09-13,MEDIUM,HIGH,Raw material shortage at precursor plant
+TC-008,SUP-09,2027-10-04,LOW,MEDIUM,On-time delivery fell below 85%
+TC-009,SUP-10,2027-11-08,HIGH,MEDIUM,Second production line qualified
