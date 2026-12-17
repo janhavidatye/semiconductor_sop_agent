@@ -13,10 +13,21 @@ Rule 1: material classification
   dollars can). A material is TOP_VOLUME if the running total of spend BEFORE it
   is still under 80%, so the material that crosses 80% is included.
 
-Run to see the current classification:
+Rule 2: safety stock targets
+  Safety stock = a % of demand during the lead time (lead-time demand),
+  so long-lead, risky items automatically get more buffer.
+    lead-time demand = normal weekly use x lead time in weeks
+    normal weekly use = average of the last 13 weeks of demand
+  The % depends on the material's class and its supplier's risk tier
+  (SAFETY_STOCK_PCT below). Critical TAIL items use the TOP_VOLUME row.
+  CUSTOM items get no safety stock. Every other item gets at least 1 week of use.
+  Pieces (EA) are rounded UP to whole numbers; litres to 1 decimal; kg to 3.
+
+Run to see the current results:
   python src/rules.py
 """
 
+import math
 import sqlite3
 from datetime import date, timedelta
 
@@ -25,7 +36,15 @@ LOOKBACK_WEEKS = 26           # weeks of demand history the rules look at
 MIN_WEEKS_USED = 13           # used in fewer weeks than this -> CUSTOM
 TOP_VOLUME_SPEND_SHARE = 0.80 # first 80% of spend -> TOP_VOLUME
 
+NORMAL_USE_WEEKS = 13         # "normal weekly use" = average of the last 13 weeks
+MIN_COVER_WEEKS = 1.0         # every non-custom item gets at least 1 week of use
+SAFETY_STOCK_PCT = {          # % of lead-time demand, by class row and supplier risk tier
+    ("TOP_VOLUME", "LOW"): 0.25, ("TOP_VOLUME", "MEDIUM"): 0.40, ("TOP_VOLUME", "HIGH"): 0.60,
+    ("TAIL", "LOW"):       0.20, ("TAIL", "MEDIUM"):       0.35, ("TAIL", "HIGH"):       0.50,
+}
+
 CUSTOM, TOP_VOLUME, TAIL = "CUSTOM", "TOP_VOLUME", "TAIL"
+DECIMALS = {"EA": 0, "L": 1, "KG": 3}
 
 
 # ---------- Rule 1: material classification ----------
@@ -55,6 +74,49 @@ def classify_materials(weekly_use, unit_cost):
         results[mat]["class"] = TOP_VOLUME if cum < TOP_VOLUME_SPEND_SHARE else TAIL
         cum += share
     return results
+
+
+# ---------- Rule 2: safety stock targets ----------
+def safety_stock_target(mat_class, critical, risk_tier, normal_weekly_use, lead_time_days, unit):
+    """
+    Returns {"target", "row", "pct", "lead_time_demand", "weeks_of_cover"} for one material.
+    """
+    if mat_class == CUSTOM:
+        return {"target": 0, "row": CUSTOM, "pct": 0.0, "lead_time_demand": 0.0, "weeks_of_cover": 0.0}
+
+    row = TOP_VOLUME if (mat_class == TOP_VOLUME or critical == "Y") else TAIL
+    pct = SAFETY_STOCK_PCT[(row, risk_tier)]
+    lead_time_demand = normal_weekly_use * lead_time_days / 7
+    target = max(pct * lead_time_demand, MIN_COVER_WEEKS * normal_weekly_use)
+
+    if unit == "EA":
+        target = math.ceil(target - 1e-9)       # whole pieces, rounded up
+    else:
+        target = round(target, DECIMALS[unit])
+    cover = target / normal_weekly_use if normal_weekly_use else 0.0
+    return {"target": target, "row": row, "pct": pct,
+            "lead_time_demand": lead_time_demand, "weeks_of_cover": cover}
+
+
+def load_normal_weekly_use(conn, as_of):
+    """Average weekly use over the NORMAL_USE_WEEKS weeks before `as_of`."""
+    start = (as_of - timedelta(weeks=NORMAL_USE_WEEKS)).isoformat()
+    return dict(conn.execute(
+        "SELECT material_id, AVG(qty_used) FROM demand_history "
+        "WHERE week_start_date >= ? AND week_start_date < ? GROUP BY material_id;",
+        (start, as_of.isoformat()),
+    ).fetchall())
+
+
+def load_material_info(conn):
+    """Critical flag, lead time, unit, current safety stock and supplier risk tier per material."""
+    rows = conn.execute(
+        "SELECT m.material_id, m.critical, m.lead_time_days, m.unit_of_measure, "
+        "m.current_safety_stock, s.risk_tier "
+        "FROM materials m JOIN suppliers s USING (supplier_id);"
+    ).fetchall()
+    return {r[0]: {"critical": r[1], "lead_time_days": r[2], "unit": r[3],
+                   "current_safety_stock": r[4], "risk_tier": r[5]} for r in rows}
 
 
 def load_weekly_use(conn, as_of):
@@ -91,3 +153,20 @@ if __name__ == "__main__":
         print(f"  {mat}  {names[mat]:<28} {r['class']:<10}  used {r['weeks_used']:>2}/{LOOKBACK_WEEKS}  {share}")
     counts = {c: sum(1 for r in result.values() if r["class"] == c) for c in order}
     print(f"\nTOP_VOLUME {counts[TOP_VOLUME]}, TAIL {counts[TAIL]}, CUSTOM {counts[CUSTOM]}")
+
+    # Rule 2
+    conn = sqlite3.connect(DB_PATH)
+    info = load_material_info(conn)
+    use = load_normal_weekly_use(conn, SIM_START)
+    conn.close()
+    print(f"\nSafety stock targets as of {SIM_START}:\n")
+    print(f"  {'Material':<36} {'Risk':<7} {'Row':<10} {'%LTD':>5} {'New target':>12} {'Cover':>7} {'Current':>10}  Change")
+    for mat in sorted(result):
+        i = info[mat]
+        ss = safety_stock_target(result[mat]["class"], i["critical"], i["risk_tier"],
+                                 use[mat], i["lead_time_days"], i["unit"])
+        cur = i["current_safety_stock"]
+        change = "same" if abs(ss["target"] - cur) < 1e-9 else ("up" if ss["target"] > cur else "down")
+        print(f"  {mat}  {names[mat]:<28} {i['risk_tier']:<7} {ss['row']:<10} "
+              f"{ss['pct'] * 100:>4.0f}% {ss['target']:>9} {i['unit']:<2} {ss['weeks_of_cover']:>4.1f} wk "
+              f"{cur:>10g}  {change}")
