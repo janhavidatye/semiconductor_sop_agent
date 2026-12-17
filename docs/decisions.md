@@ -107,3 +107,43 @@ Key rules agreed with the tables:
 Research real lead times, costs, shelf lives, usage per wafer and QC hold days (parked)
 ## Choose dashboard and user interface tools
 ## Decide which fields to make messy on purpose
+
+
+## 6. Synthetic data (Dec 2026)
+
+All numbers are placeholders until researched.
+
+### Shared settings (config.py)
+
+| Decision | Reason |
+|---|---|
+| Simulation starts Monday 2027-01-04; 78 weeks of history before it, 52 weeks simulated | Enough history to measure variability; 12 months to test the policy |
+| Random seed 42 | The same "random" data on every run, so results can be repeated |
+| `data/*.db` kept off GitHub; CSV copies committed | The database is rebuilt by the scripts; CSVs are readable on GitHub |
+| `make_master_data.py` switches links off while rebuilding | Rerunning it failed once other tables pointed at suppliers |
+
+### Table by table
+
+| Table | Decision | Reason |
+|---|---|---|
+| 2 Suppliers | 11 fictional suppliers (not 10) | Keeps each country and material group realistic |
+| 3 Supplier tier history | 9 changes in 2027 (5 up, 4 down); the script checks each change follows the current tier | Tests the immediate rise to HIGH and the 30-day rule |
+| 4 Wafer starts | About 6,000 a week; actuals within about 3% of plan; a 5% chance of a downtime week about 8% short; +15% ramp from 2027-06-07; future actuals blank | Realistic plan-vs-actual gaps; the simulation reveals 2027 actuals week by week |
+| 7 Fab events | 14 events (5 history, 9 in 2027); the ramp is one row with a blank material (= whole fab) and blank extra_qty | Avoids 16 repeated rows and double counting with wafer starts |
+| 7 Fab events | History events included | Without them, custom items would show zero demand for 78 weeks |
+| 7 Fab events | extra_qty = total for the event, spread evenly over its weeks; EV-105 (SOI, 3 weeks' notice, 16-week lead time) is designed to arrive late | Clear rule; a built-in late-order test |
+| 5 Demand history | History weeks only (1,248 rows) | Actual demand for 2027 is created by the simulation |
+| 5 Demand history | Steady: about 5% noise; wear: whole-number counts (Poisson); custom: only in event weeks; pieces whole, litres 1 decimal, kg 3 decimals | Matches how each kind of material is really used |
+| 6 Demand forecast | 24 monthly runs (12 in 2026, 12 in 2027), each 26 weeks ahead | Forecast accuracy can be measured from day one |
+| 6 Demand forecast | An event (and the ramp) appears in the forecast only once it is announced | Planners cannot forecast what they do not know yet |
+| 6 Demand forecast | Planners pad critical items +10%, adjust others by about 5% | Tests whether planner adjustments help or hurt (forecast value add) |
+| 6 Demand forecast | Confidence 90% for announced custom events; 2 tentative lines at 60% (a photomask order that never happens, an early hint of EV-105) | Tests the 70% custom buying rule from both sides |
+| 8 Inventory lots | Deliberate start: ArF photoresist and tantalum targets low, ceria slurry overstocked, custom items zero, the rest at safety stock + 3 weeks | Gives the rules engine real problems to catch early |
+| 8 Inventory lots | Expiring items in 3 lots, the oldest expiring about 3 weeks after the start; newest lot ON_HOLD if QC is not finished; one EXPIRED KrF lot on the shelf | Tests FEFO, scrap, and usable vs on-hand stock |
+| 9 Purchase orders | One received order behind every lot, plus one older order per material; past lateness follows each supplier's on-time % | Tables 8 and 9 link up like real ERP data |
+| 9 Purchase orders | Open orders have a blank received date; test cases: ArF due 2027-01-25 (2-week gap), tantalum due 2027-02-01, photomasks for the March launch due 2027-02-01; no open order for ceria or SOI | Gives the first monthly cycle real decisions to make |
+| 10 Recommendations log | Starts empty; outcome defaults to PENDING | Filled by the simulation and the look-back |
+
+### Noted for later
+
+- The ALD precursor and CMP pads start with about 9 weeks of cover because their placeholder safety stock is high compared with use. Check this when real numbers are researched.
