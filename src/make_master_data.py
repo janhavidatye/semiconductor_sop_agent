@@ -145,7 +145,9 @@ def main():
     DATA_DIR.mkdir(exist_ok=True)
 
     conn = sqlite3.connect(DB_PATH)
-    conn.execute("PRAGMA foreign_keys = ON;")  # make SQLite enforce supplier links
+    # Links are switched off while the tables are rebuilt. Otherwise a rerun
+    # fails, because other tables (e.g. supplier_tier_history) point at suppliers.
+    conn.execute("PRAGMA foreign_keys = OFF;")
     cur = conn.cursor()
 
     # Start fresh each run, so rerunning the script never creates duplicates.
@@ -154,6 +156,7 @@ def main():
 
     cur.execute(CREATE_SUPPLIERS)
     cur.execute(CREATE_MATERIALS)
+    conn.execute("PRAGMA foreign_keys = ON;")  # links checked again for the new rows
 
     cur.executemany("INSERT INTO suppliers VALUES (?, ?, ?, ?, ?, ?);", SUPPLIERS)
     cur.executemany(
