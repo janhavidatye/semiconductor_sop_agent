@@ -38,6 +38,21 @@ Rule 4: supplier tier 30-day rule
     - any move DOWN waits 30 days (the lower tier applies from day 30)
   Rule 2 uses the effective tier, not the latest tier.
 
+Rule 5: shortage projection
+  Projects USABLE stock week by week for 26 weeks, assuming NO new orders:
+    - stock is tracked lot by lot; the lot that expires soonest is used first (FEFO)
+    - ON_HOLD lots become usable when QC finishes
+    - open orders become usable at due date + QC hold days (assumed on time)
+    - lots are removed on their expiry date; what is left is expected SCRAP
+    - expected use = the planner-adjusted (consensus) forecast from the latest
+      forecast run; custom items count only lines at 70%+ confidence
+  Within a week, use comes first, then lots that expired that week are removed.
+  Two warnings, each with the FIRST week it happens:
+    BELOW SAFETY STOCK  usable stock at week end < safety stock target
+    STOCKOUT            not enough usable stock to cover that week's use
+  Also reported: whether the stockout falls INSIDE the lead time (too late for a
+  normal order), and a 4-week bucket summary for the pre-read.
+
 Run to see the current results:
   python src/rules.py
 """
@@ -60,6 +75,10 @@ SAFETY_STOCK_PCT = {          # % of lead-time demand, by class row and supplier
 
 TIER_HOLD_DAYS = 30           # a move down waits this many days
 TIER_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+
+PROJECTION_WEEKS = 26         # how far the shortage projection looks ahead
+BUCKET_WEEKS = 4              # report the projection in 4-week buckets
+CUSTOM_MIN_CONFIDENCE = 70    # custom forecast lines below this % are ignored
 
 SHELF_LIFE_MARGIN = 0.80      # plan to use stock by 80% of its usable shelf life
 TYPICAL_ORDER_WEEKS = 3.0     # one typical order = 3 weeks of use
@@ -181,6 +200,96 @@ def load_start_tiers(conn):
     return dict(conn.execute("SELECT supplier_id, risk_tier FROM suppliers;").fetchall())
 
 
+# ---------- Rule 5: shortage projection ----------
+def project_stock(lots, weekly_demand, weeks, safety_stock):
+    """
+    lots:          [{"qty", "usable_from": date, "expiry": date or None}, ...]
+                   on-hand lots AND open orders (an open order is a future lot)
+    weekly_demand: {week_start date: expected use}
+    weeks:         [week_start date, ...] (Mondays), in order
+    safety_stock:  the target from Rules 2-4
+    Returns {"weekly", "first_below_ss", "first_stockout", "total_scrap", "buckets"}.
+    """
+    lots = [dict(l) for l in lots]                  # never change the caller's lots
+    weekly, first_below, first_out, total_scrap = [], None, None, 0.0
+
+    for week in weeks:
+        week_end = week + timedelta(days=6)
+        usable = [l for l in lots if l["usable_from"] <= week_end and l["qty"] > 0]
+        start = sum(l["qty"] for l in usable)
+        arrivals = sum(l["qty"] for l in usable if l["usable_from"] >= week)
+
+        # Use stock, soonest expiry first (FEFO)
+        need = weekly_demand.get(week, 0.0)
+        for lot in sorted(usable, key=lambda l: l["expiry"] or date.max):
+            take = min(lot["qty"], need)
+            lot["qty"] -= take
+            need -= take
+        short = need if need > 1e-9 else 0.0
+
+        # Remove what expired this week
+        expired = 0.0
+        for lot in lots:
+            if lot["expiry"] and lot["expiry"] <= week_end and lot["qty"] > 0 and lot["usable_from"] <= week_end:
+                expired += lot["qty"]
+                lot["qty"] = 0.0
+        total_scrap += expired
+
+        end = sum(l["qty"] for l in lots if l["usable_from"] <= week_end)
+        if short > 0 and first_out is None:
+            first_out = week
+        if end < safety_stock - 1e-9 and first_below is None:
+            first_below = week
+        weekly.append({"week": week, "start": start, "arrivals": arrivals,
+                       "demand": weekly_demand.get(week, 0.0), "expired": expired,
+                       "end": end, "short": short})
+
+    buckets = []
+    for b in range(0, len(weekly), BUCKET_WEEKS):
+        chunk = weekly[b:b + BUCKET_WEEKS]
+        buckets.append({"from": chunk[0]["week"], "to": chunk[-1]["week"],
+                        "demand": sum(w["demand"] for w in chunk),
+                        "arrivals": sum(w["arrivals"] for w in chunk),
+                        "expired": sum(w["expired"] for w in chunk),
+                        "end": chunk[-1]["end"],
+                        "short": sum(w["short"] for w in chunk)})
+    return {"weekly": weekly, "first_below_ss": first_below, "first_stockout": first_out,
+            "total_scrap": total_scrap, "buckets": buckets}
+
+
+def load_projection_inputs(conn, mat, info, as_of):
+    """Lots (on hand + open orders) and expected weekly use for one material."""
+    qc = timedelta(days=info["qc_hold_days"] or 0)
+    shelf = info["shelf_life_days"]
+    lots = []
+    for qty, received, expiry, status in conn.execute(
+        "SELECT qty_on_hand, received_date, expiry_date, status FROM inventory_lots "
+        "WHERE material_id = ? AND status != 'EXPIRED';", (mat,)
+    ):
+        usable_from = date.fromisoformat(received) + qc if status == "ON_HOLD" else date.min
+        lots.append({"qty": qty, "usable_from": usable_from,
+                     "expiry": date.fromisoformat(expiry) if expiry else None})
+    for qty, due in conn.execute(
+        "SELECT order_qty, due_date FROM purchase_orders WHERE material_id = ? AND status = 'OPEN';", (mat,)
+    ):
+        due = date.fromisoformat(due)
+        lots.append({"qty": qty, "usable_from": due + qc,
+                     "expiry": due + timedelta(days=shelf) if shelf else None})
+
+    run = conn.execute("SELECT MAX(forecast_date) FROM demand_forecast WHERE forecast_date <= ?;",
+                       (as_of.isoformat(),)).fetchone()[0]
+    demand = {}
+    for week, consensus, confidence in conn.execute(
+        "SELECT week_start_date, consensus_forecast, confidence_pct FROM demand_forecast "
+        "WHERE forecast_date = ? AND material_id = ?;", (run, mat)
+    ):
+        if confidence is not None and confidence < CUSTOM_MIN_CONFIDENCE:
+            continue
+        demand[date.fromisoformat(week)] = consensus
+    weeks = [as_of + timedelta(weeks=i) for i in range(PROJECTION_WEEKS)]
+    return lots, demand, weeks
+
+
 def load_normal_weekly_use(conn, as_of):
     """Average weekly use over the NORMAL_USE_WEEKS weeks before `as_of`."""
     start = (as_of - timedelta(weeks=NORMAL_USE_WEEKS)).isoformat()
@@ -281,3 +390,22 @@ if __name__ == "__main__":
         cells = [effective_tier(start_tiers[sup], changes[sup], d)[0] for d in months]
         print(f"  {sup}    " + "   ".join(cells))
     print("  (L = LOW, M = MEDIUM, H = HIGH; suppliers with no changes are not shown)")
+
+    # Rule 5
+    conn = sqlite3.connect(DB_PATH)
+    print(f"\nShortage projection from {SIM_START}, next {PROJECTION_WEEKS} weeks, no new orders (Rule 5):\n")
+    print(f"  {'Material':<36} {'Safety stock':>13} {'Below SS':>11} {'Stockout':>11}  {'Inside lead?':<12} {'Scrap':>8}")
+    for mat in sorted(result):
+        i = info[mat]
+        ss = safety_stock_target(result[mat]["class"], i["critical"], i["risk_tier"],
+                                 use[mat], i["lead_time_days"], i["unit"])["target"]
+        lots, demand, weeks = load_projection_inputs(conn, mat, i, SIM_START)
+        p = project_stock(lots, demand, weeks, ss)
+        out = p["first_stockout"]
+        inside = out is not None and out <= SIM_START + timedelta(days=i["lead_time_days"])
+        d = DECIMALS[i["unit"]]
+        print(f"  {mat}  {names[mat]:<28} {ss:>10} {i['unit']:<2} "
+              f"{str(p['first_below_ss'] or '-'):>11} {str(out or '-'):>11}  "
+              f"{'YES' if inside else '':<12} {p['total_scrap']:>8.{d}f}")
+    conn.close()
+    print("  (Inside lead = runs out before a normal order placed today could arrive)")
