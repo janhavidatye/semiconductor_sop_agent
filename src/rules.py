@@ -32,6 +32,12 @@ Rule 3: shelf-life cap (expiring materials only)
   the 1-week minimum, the cap still wins and a WARNING is raised for a planner.
   (Shelf life will also limit order sizes in Rule 5.)
 
+Rule 4: supplier tier 30-day rule
+  Effective tier = the HIGHEST tier the supplier has had in the last 30 days.
+    - any move UP applies straight away
+    - any move DOWN waits 30 days (the lower tier applies from day 30)
+  Rule 2 uses the effective tier, not the latest tier.
+
 Run to see the current results:
   python src/rules.py
 """
@@ -51,6 +57,9 @@ SAFETY_STOCK_PCT = {          # % of lead-time demand, by class row and supplier
     ("TOP_VOLUME", "LOW"): 0.25, ("TOP_VOLUME", "MEDIUM"): 0.40, ("TOP_VOLUME", "HIGH"): 0.60,
     ("TAIL", "LOW"):       0.20, ("TAIL", "MEDIUM"):       0.35, ("TAIL", "HIGH"):       0.50,
 }
+
+TIER_HOLD_DAYS = 30           # a move down waits this many days
+TIER_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
 
 SHELF_LIFE_MARGIN = 0.80      # plan to use stock by 80% of its usable shelf life
 TYPICAL_ORDER_WEEKS = 3.0     # one typical order = 3 weeks of use
@@ -133,6 +142,45 @@ def apply_shelf_life_cap(target, unit, normal_weekly_use, shelf_life_days, qc_ho
     return {"final": cap, "cap": cap, "cap_weeks": cap_weeks, "capped": True, "warning": warning}
 
 
+# ---------- Rule 4: supplier tier 30-day rule ----------
+def effective_tier(start_tier, changes, as_of):
+    """
+    start_tier: the supplier's tier before its first change
+    changes:    [(change_date, old_tier, new_tier), ...] as date objects, any order
+    as_of:      the date to evaluate (changes after it are ignored)
+    Returns the highest tier the supplier held at any time in the last
+    TIER_HOLD_DAYS days, up to and including as_of.
+    """
+    window_start = as_of - timedelta(days=TIER_HOLD_DAYS)
+    past = sorted((c for c in changes if c[0] <= as_of), key=lambda c: c[0])
+
+    # Build periods: (tier, start, end); end = None means "still current"
+    periods, tier, start = [], start_tier, date.min
+    for change_date, old, new in past:
+        periods.append((tier, start, change_date))
+        tier, start = new, change_date
+    periods.append((tier, start, None))
+
+    # A tier counts if its period was still running after window_start
+    held = [t for t, _, end in periods if end is None or end > window_start]
+    return max(held, key=lambda t: TIER_RANK[t])
+
+
+def load_tier_changes(conn):
+    """{supplier_id: [(change_date, old_tier, new_tier), ...]} from supplier_tier_history."""
+    changes = {}
+    for sup, d, old, new in conn.execute(
+        "SELECT supplier_id, change_date, old_tier, new_tier FROM supplier_tier_history;"
+    ):
+        changes.setdefault(sup, []).append((date.fromisoformat(d), old, new))
+    return changes
+
+
+def load_start_tiers(conn):
+    """Each supplier's tier on SIM_START (the suppliers table)."""
+    return dict(conn.execute("SELECT supplier_id, risk_tier FROM suppliers;").fetchall())
+
+
 def load_normal_weekly_use(conn, as_of):
     """Average weekly use over the NORMAL_USE_WEEKS weeks before `as_of`."""
     start = (as_of - timedelta(weeks=NORMAL_USE_WEEKS)).isoformat()
@@ -146,13 +194,13 @@ def load_normal_weekly_use(conn, as_of):
 def load_material_info(conn):
     """Critical flag, lead time, unit, current safety stock and supplier risk tier per material."""
     rows = conn.execute(
-        "SELECT m.material_id, m.critical, m.lead_time_days, m.unit_of_measure, "
+        "SELECT m.material_id, m.critical, m.lead_time_days, m.unit_of_measure, m.supplier_id, "
         "m.current_safety_stock, s.risk_tier, m.shelf_life_days, m.qc_hold_days "
         "FROM materials m JOIN suppliers s USING (supplier_id);"
     ).fetchall()
-    return {r[0]: {"critical": r[1], "lead_time_days": r[2], "unit": r[3],
-                   "current_safety_stock": r[4], "risk_tier": r[5],
-                   "shelf_life_days": r[6], "qc_hold_days": r[7]} for r in rows}
+    return {r[0]: {"critical": r[1], "lead_time_days": r[2], "unit": r[3], "supplier_id": r[4],
+                   "current_safety_stock": r[5], "risk_tier": r[6],
+                   "shelf_life_days": r[7], "qc_hold_days": r[8]} for r in rows}
 
 
 def load_weekly_use(conn, as_of):
@@ -220,3 +268,16 @@ if __name__ == "__main__":
         outcome = "CAPPED" + (" + WARNING" if cap["warning"] else "") if cap["capped"] else "under cap"
         print(f"  {mat}  {names[mat]:<28} {i['shelf_life_days']:>4} d "
               f"{ss['weeks_of_cover']:>8.1f} weeks {cap['cap_weeks']:>8.1f} weeks  {outcome}")
+
+    # Rule 4
+    conn = sqlite3.connect(DB_PATH)
+    changes = load_tier_changes(conn)
+    start_tiers = load_start_tiers(conn)
+    conn.close()
+    months = [date(2027, m, 1) for m in range(1, 13)]
+    print("\nEffective supplier tier on the 1st of each month in 2027 (Rule 4):\n")
+    print("  Supplier  " + " ".join(d.strftime("%b") for d in months))
+    for sup in sorted(changes):
+        cells = [effective_tier(start_tiers[sup], changes[sup], d)[0] for d in months]
+        print(f"  {sup}    " + "   ".join(cells))
+    print("  (L = LOW, M = MEDIUM, H = HIGH; suppliers with no changes are not shown)")
