@@ -53,6 +53,23 @@ Rule 5: shortage projection
   Also reported: whether the stockout falls INSIDE the lead time (too late for a
   normal order), and a 4-week bucket summary for the pre-read.
 
+Rule 6: order recommendations (REGULAR and SPIKE orders)
+  Uses the Rule 5 projection:
+    need date     = first week projected stock drops below safety stock
+    order-by date = need date - (lead time + QC hold days)
+  Timing:
+    ORDER_NOW  the order-by date is before the next monthly cycle (or already passed)
+    NOT_YET    a later cycle can still order in time
+    NO_ORDER   stock never drops below safety stock in the projection
+  URGENT = a real STOCKOUT before a normal order placed today could arrive
+           (being below safety stock alone is NOT urgent). Urgent items go to
+           the Exception agent, which can consider expediting.
+  Quantity: enough to keep projected stock at or above safety stock from the need
+           week through 4 more weeks (until the next cycle), rounded UP to full lots,
+           then capped by shelf life (usable shelf weeks x 80% - safety stock weeks).
+  Type:     SPIKE if a fab event (incl. the ramp) falls in that window, or the
+           supplier's effective tier went up in the last 30 days; else REGULAR.
+
 Run to see the current results:
   python src/rules.py
 """
@@ -79,6 +96,9 @@ TIER_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
 PROJECTION_WEEKS = 26         # how far the shortage projection looks ahead
 BUCKET_WEEKS = 4              # report the projection in 4-week buckets
 CUSTOM_MIN_CONFIDENCE = 70    # custom forecast lines below this % are ignored
+
+CYCLE_WEEKS = 4               # monthly cycle: the next chance to order is 4 weeks away
+ORDER_COVER_WEEKS = 4         # an order keeps stock above safety stock for 4 weeks after need
 
 SHELF_LIFE_MARGIN = 0.80      # plan to use stock by 80% of its usable shelf life
 TYPICAL_ORDER_WEEKS = 3.0     # one typical order = 3 weeks of use
@@ -257,6 +277,74 @@ def project_stock(lots, weekly_demand, weeks, safety_stock):
             "total_scrap": total_scrap, "buckets": buckets}
 
 
+# ---------- Rule 6: order recommendations ----------
+def recommend_order(projection, safety_stock, as_of, lead_time_days, qc_hold_days,
+                    lot_size, unit, normal_weekly_use, shelf_life_days=None,
+                    event_in_window=False, tier_went_up=False):
+    """
+    projection: the result of project_stock() for this material
+    Returns {"action", "urgent", "order_type", "need_date", "order_by", "qty",
+             "shelf_capped", "shelf_warning"}.
+    """
+    need = projection["first_below_ss"]
+    if need is None:
+        return {"action": "NO_ORDER", "urgent": False, "order_type": None, "need_date": None,
+                "order_by": None, "qty": 0, "shelf_capped": False, "shelf_warning": False}
+
+    total_lead = timedelta(days=lead_time_days + (qc_hold_days or 0))
+    order_by = need - total_lead
+    action = "ORDER_NOW" if order_by < as_of + timedelta(weeks=CYCLE_WEEKS) else "NOT_YET"
+    stockout = projection["first_stockout"]
+    urgent = stockout is not None and stockout < as_of + total_lead
+
+    # Quantity: the biggest gap below safety stock from the need week through ORDER_COVER_WEEKS
+    window_end = need + timedelta(weeks=ORDER_COVER_WEEKS)
+    cum_short, gap = 0.0, 0.0
+    for w in projection["weekly"]:
+        cum_short += w["short"]
+        if need <= w["week"] < window_end:
+            gap = max(gap, safety_stock - w["end"] + cum_short)
+    qty = max(1, math.ceil(gap / lot_size - 1e-9)) * lot_size
+
+    # Shelf-life cap on the order size
+    shelf_capped = shelf_warning = False
+    if shelf_life_days and normal_weekly_use:
+        usable_weeks = (shelf_life_days - (qc_hold_days or 0)) / 7
+        max_weeks = usable_weeks * SHELF_LIFE_MARGIN - safety_stock / normal_weekly_use
+        max_qty = math.floor(max(0.0, max_weeks) * normal_weekly_use / lot_size + 1e-9) * lot_size
+        if qty > max_qty:
+            shelf_capped = True
+            if max_qty < lot_size:
+                qty, shelf_warning = lot_size, True     # at least one lot, but warn a planner
+            else:
+                qty = max_qty
+    qty = round(qty, DECIMALS[unit])
+
+    order_type = "SPIKE" if (event_in_window or tier_went_up) else "REGULAR"
+    return {"action": action, "urgent": urgent, "order_type": order_type, "need_date": need,
+            "order_by": order_by, "qty": qty, "shelf_capped": shelf_capped,
+            "shelf_warning": shelf_warning}
+
+
+def load_spike_flags(conn, mat, supplier_id, demand_type, need_date, as_of, start_tiers, tier_changes):
+    """(event_in_window, tier_went_up) for one material, as seen on `as_of`."""
+    if need_date is None:
+        return False, False
+    window_end = need_date + timedelta(weeks=ORDER_COVER_WEEKS)
+    event = False
+    for etype, m, start, end in conn.execute(
+        "SELECT event_type, material_id, start_week, end_week FROM fab_events WHERE announced_date <= ?;",
+        (as_of.isoformat(),),
+    ):
+        applies = (m == mat) or (etype == "RAMP" and m is None and demand_type != "Custom")
+        if applies and date.fromisoformat(start) < window_end and date.fromisoformat(end) >= need_date:
+            event = True
+    changes = tier_changes.get(supplier_id, [])
+    now = effective_tier(start_tiers[supplier_id], changes, as_of)
+    before = effective_tier(start_tiers[supplier_id], changes, as_of - timedelta(days=TIER_HOLD_DAYS))
+    return event, TIER_RANK[now] > TIER_RANK[before]
+
+
 def load_projection_inputs(conn, mat, info, as_of):
     """Lots (on hand + open orders) and expected weekly use for one material."""
     qc = timedelta(days=info["qc_hold_days"] or 0)
@@ -304,12 +392,14 @@ def load_material_info(conn):
     """Critical flag, lead time, unit, current safety stock and supplier risk tier per material."""
     rows = conn.execute(
         "SELECT m.material_id, m.critical, m.lead_time_days, m.unit_of_measure, m.supplier_id, "
-        "m.current_safety_stock, s.risk_tier, m.shelf_life_days, m.qc_hold_days "
+        "m.current_safety_stock, s.risk_tier, m.shelf_life_days, m.qc_hold_days, "
+        "m.lot_size, m.demand_type "
         "FROM materials m JOIN suppliers s USING (supplier_id);"
     ).fetchall()
     return {r[0]: {"critical": r[1], "lead_time_days": r[2], "unit": r[3], "supplier_id": r[4],
                    "current_safety_stock": r[5], "risk_tier": r[6],
-                   "shelf_life_days": r[7], "qc_hold_days": r[8]} for r in rows}
+                   "shelf_life_days": r[7], "qc_hold_days": r[8],
+                   "lot_size": r[9], "demand_type": r[10]} for r in rows}
 
 
 def load_weekly_use(conn, as_of):
@@ -409,3 +499,30 @@ if __name__ == "__main__":
               f"{'YES' if inside else '':<12} {p['total_scrap']:>8.{d}f}")
     conn.close()
     print("  (Inside lead = runs out before a normal order placed today could arrive)")
+
+    # Rule 6
+    conn = sqlite3.connect(DB_PATH)
+    tier_changes, start_tiers = load_tier_changes(conn), load_start_tiers(conn)
+    print(f"\nOrder recommendations on {SIM_START} (Rule 6):\n")
+    print(f"  {'Material':<36} {'Action':<10} {'Urgent':<7} {'Type':<8} {'Qty':>9}    {'Need date':<11} {'Order by':<11}")
+    summary = {}
+    for mat in sorted(result):
+        i = info[mat]
+        ss = safety_stock_target(result[mat]["class"], i["critical"], i["risk_tier"],
+                                 use[mat], i["lead_time_days"], i["unit"])["target"]
+        lots, demand, weeks = load_projection_inputs(conn, mat, i, SIM_START)
+        p = project_stock(lots, demand, weeks, ss)
+        event, tier_up = load_spike_flags(conn, mat, i["supplier_id"], i["demand_type"],
+                                          p["first_below_ss"], SIM_START, start_tiers, tier_changes)
+        r = recommend_order(p, ss, SIM_START, i["lead_time_days"], i["qc_hold_days"], i["lot_size"],
+                            i["unit"], use[mat], i["shelf_life_days"], event, tier_up)
+        summary[r["action"]] = summary.get(r["action"], 0) + 1
+        if r["action"] == "NO_ORDER":
+            print(f"  {mat}  {names[mat]:<28} NO_ORDER")
+            continue
+        note = " (shelf-life capped)" if r["shelf_capped"] else ""
+        print(f"  {mat}  {names[mat]:<28} {r['action']:<10} {'YES' if r['urgent'] else '':<7} "
+              f"{r['order_type']:<8} {r['qty']:>9} {i['unit']:<2} {str(r['need_date']):<11} "
+              f"{str(r['order_by']):<11}{note}")
+    conn.close()
+    print("  " + ", ".join(f"{k} {v}" for k, v in sorted(summary.items())))
