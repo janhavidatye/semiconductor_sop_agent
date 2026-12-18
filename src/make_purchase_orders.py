@@ -11,11 +11,13 @@ Two kinds of rows:
             on-time % from the suppliers table.
   OPEN      placed but not yet arrived on SIM_START. received_date stays blank;
             whether they arrive late is decided during the simulation.
+            Each material has a PIPELINE of open orders covering its lead time
+            (one about every 3 weeks), as a real fab would.
 
 Deliberate test cases in the open orders:
-  ArF photoresist  next order due 2027-01-25, but usable stock lasts about
+  ArF photoresist  FIRST open order due 2027-01-25, but usable stock lasts about
                    1 week -> a 2-week gap the first monthly cycle should catch
-  Tantalum target  next order due 2027-02-01, also a short gap
+  Tantalum target  FIRST open order due 2027-02-01, also a short gap
   Photomask        order for the March new product launch (EV-102), placed after
                    it was announced in December -> a known custom event ordered on time
   Ceria slurry     no open order (it is overstocked)
@@ -40,7 +42,10 @@ DECIMALS = {"EA": 0, "L": 1, "KG": 3}
 ORDER_COVER_WEEKS = 3          # a regular order covers about 3 weeks of use
 LATE_DAYS = (3, 14)            # a late delivery arrives 3 to 14 days after its due date
 
-# Fixed open orders for the test cases: material -> (due_date, qty, po_type)
+PIPELINE_SPACING_WEEKS = 3     # open orders arrive about every 3 weeks
+
+# Test cases: material -> (FIRST due date, first qty, po_type); later pipeline orders follow
+
 OPEN_OVERRIDES = {
     "FC-005": ("2027-01-25", 24, "REGULAR"),   # ArF photoresist: 2-week gap
     "FC-010": ("2027-02-01", 4, "REGULAR"),    # Tantalum target: short gap
@@ -119,21 +124,28 @@ def main():
         po_type = "EXPEDITE" if mat == "FC-010" else "REGULAR"   # one rushed order in history
         rows.append(received_row(mat, qty, received, po_type))
 
-    # 3. Open orders on SIM_START (one per steady/wear material, except the overstocked one)
+    # 3. Open orders on SIM_START: a pipeline covering each material's lead time.
+    #    One order every 3 weeks, from the first due date up to SIM_START + lead time,
+    #    as a real fab would have on the way. Test cases keep their late first due date.
     for i, (mat, m) in enumerate(materials.items()):
         if m[1] == "Custom" or mat in NO_OPEN_ORDER:
             continue
         _, _, unit, sup, lead, lot_size = m
+        regular_qty = round_up_to_lot(ORDER_COVER_WEEKS * weekly_use[mat], lot_size, unit)
+        last_due = SIM_START + timedelta(days=lead)
         if mat in OPEN_OVERRIDES:
-            due_s, qty, po_type = OPEN_OVERRIDES[mat]
+            due_s, first_qty, _ = OPEN_OVERRIDES[mat]
             due = date.fromisoformat(due_s)
         else:
-            weeks_out = min(1 + i % 6, max(1, lead // 7))
-            due = SIM_START + timedelta(weeks=weeks_out)
-            qty = round_up_to_lot(ORDER_COVER_WEEKS * weekly_use[mat], lot_size, unit)
-            po_type = "REGULAR"
-        order = due - timedelta(days=lead)
-        rows.append([mat, sup, qty, order.isoformat(), due.isoformat(), None, po_type, "OPEN"])
+            due = SIM_START + timedelta(weeks=1 + i % 3)
+            first_qty = regular_qty
+        due = min(due, last_due)
+        qty = first_qty
+        while due <= last_due:
+            order = due - timedelta(days=lead)
+            rows.append([mat, sup, qty, order.isoformat(), due.isoformat(), None, "REGULAR", "OPEN"])
+            due += timedelta(weeks=PIPELINE_SPACING_WEEKS)
+            qty = regular_qty
 
     # 4. Custom-item orders
     for mat, qty, order_s, po_type, status in CUSTOM_ORDERS:
@@ -173,12 +185,13 @@ def main():
     for r in rows:
         types[r[7]] = types.get(r[7], 0) + 1
     print("By type: " + ", ".join(f"{k} {v}" for k, v in sorted(types.items())))
-    print("\nOpen orders on 2027-01-04 (test cases marked):")
+    print("\nOpen orders on 2027-01-04, per material (test cases marked):")
     marks = {"FC-005": "<- 2-week gap test", "FC-010": "<- short gap test", "FC-008": "<- known March launch"}
-    for r in rows:
-        if r[8] == "OPEN":
-            d = DECIMALS[materials[r[1]][2]]
-            print(f"  {r[0]}  {r[1]}  qty {r[3]:>9.{d}f}  due {r[5]}  {marks.get(r[1], '')}")
+    open_rows = [r for r in rows if r[8] == "OPEN"]
+    for mat in sorted({r[1] for r in open_rows}):
+        mine = [r for r in open_rows if r[1] == mat]
+        print(f"  {mat}  {len(mine)} order{'s' if len(mine) > 1 else ''}, first due {min(r[5] for r in mine)}, "
+              f"last due {max(r[5] for r in mine)}  {marks.get(mat, '')}")
     conn.close()
     print("\nSaved: data/purchase_orders.csv")
 
