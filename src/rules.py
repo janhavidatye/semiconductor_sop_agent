@@ -64,18 +64,28 @@ Rule 6: order recommendations (REGULAR and SPIKE orders)
   URGENT = a real STOCKOUT before a normal order placed today could arrive
            (being below safety stock alone is NOT urgent). Urgent items go to
            the Exception agent, which can consider expediting.
-  Quantity: enough to keep projected stock at or above safety stock from the need
-           week through 4 more weeks (until the next cycle), rounded UP to full lots,
-           then capped by shelf life (usable shelf weeks x 80% - safety stock weeks).
+  Quantity (order-up-to, the standard periodic-review method):
+           the order arrives after lead time + QC days. It must keep projected stock at
+           or above safety stock from its arrival until the NEXT cycle's order can
+           arrive (4 weeks later), counting any stock that runs out before then.
+           Rounded UP to full lots, then capped by shelf life
+           (usable shelf weeks x 80% - safety stock weeks).
+           ORDER_NOW if that quantity is above zero, otherwise NOT_YET.
+           (Changed Dec 2026: the first version sized orders from the need date,
+           which left the weeks when the order actually arrives uncovered.)
   Type:     SPIKE if a fab event (incl. the ramp) falls in that window, or the
            supplier's effective tier went up in the last 30 days; else REGULAR.
 
 Rule 7: custom-item buying (photomasks, SOI wafers; no safety stock)
   Buy only for CONFIRMED demand (forecast lines at 70%+ confidence):
     need date = first week a confirmed need is not covered by stock or open orders
-    quantity  = total uncovered confirmed demand in the next 26 weeks, rounded UP to lots
-    timing    = same as Rule 6 (ORDER_NOW before the next cycle, else NOT_YET)
-    LATE      = needed before an order placed today could arrive -> URGENT
+    quantity  = uncovered confirmed demand in the next 26 weeks that a normal order
+                placed today can still reach (arriving after lead time + QC),
+                rounded UP to lots
+    timing    = ORDER_NOW if that order must be placed before the next cycle, else NOT_YET
+    LATE      = confirmed demand needed BEFORE an order placed today could arrive.
+                It is not bought normally (it would arrive after the need and sit unused);
+                it is flagged URGENT with its quantity (late_qty) for the Exception agent.
   Lines below 70% are NOT bought: they go on a WATCH list with a "decide by"
   date (the last day an order could still arrive in time).
 
@@ -302,18 +312,26 @@ def recommend_order(projection, safety_stock, as_of, lead_time_days, qc_hold_day
 
     total_lead = timedelta(days=lead_time_days + (qc_hold_days or 0))
     order_by = need - total_lead
-    action = "ORDER_NOW" if order_by < as_of + timedelta(weeks=CYCLE_WEEKS) else "NOT_YET"
     stockout = projection["first_stockout"]
     urgent = stockout is not None and stockout < as_of + total_lead
 
-    # Quantity: the biggest gap below safety stock from the need week through ORDER_COVER_WEEKS
-    window_end = need + timedelta(weeks=ORDER_COVER_WEEKS)
+    # Quantity (order-up-to): cover from arrival until the next cycle's order can arrive
+    arrival = as_of + total_lead
+    window_end = arrival + timedelta(weeks=ORDER_COVER_WEEKS)
     cum_short, gap = 0.0, 0.0
     for w in projection["weekly"]:
+        week_end = w["week"] + timedelta(days=6)
+        if week_end < arrival:
+            continue                         # weeks before arrival: this order cannot help
+        if w["week"] >= window_end:
+            break
         cum_short += w["short"]
-        if need <= w["week"] < window_end:
-            gap = max(gap, safety_stock - w["end"] + cum_short)
-    qty = max(1, math.ceil(gap / lot_size - 1e-9)) * lot_size
+        gap = max(gap, safety_stock - w["end"] + cum_short)
+    if gap <= 1e-9:
+        return {"action": "NOT_YET", "urgent": urgent, "order_type": None, "need_date": need,
+                "order_by": order_by, "qty": 0, "shelf_capped": False, "shelf_warning": False}
+    action = "ORDER_NOW"
+    qty = math.ceil(gap / lot_size - 1e-9) * lot_size
 
     # Shelf-life cap on the order size
     shelf_capped = shelf_warning = False
@@ -340,7 +358,8 @@ def recommend_custom(lots, confirmed_demand, tentative_demand, weeks, as_of,
                      lead_time_days, qc_hold_days, lot_size, unit):
     """
     confirmed_demand: {week: qty} at 70%+ confidence; tentative_demand: {week: qty} below 70%
-    Returns {"action", "urgent", "need_date", "order_by", "qty", "watch"}.
+    Returns {"action", "urgent", "need_date", "order_by", "qty", "late_qty", "watch"}.
+    action: ORDER_NOW, NOT_YET, LATE (only unreachable demand) or NO_ORDER.
     watch = None, or {"first_week", "qty", "decide_by"} for tentative demand.
     """
     total_lead = timedelta(days=lead_time_days + (qc_hold_days or 0))
@@ -355,16 +374,25 @@ def recommend_custom(lots, confirmed_demand, tentative_demand, weeks, as_of,
 
     if need is None:
         return {"action": "NO_ORDER", "urgent": False, "need_date": None, "order_by": None,
-                "qty": 0, "watch": watch}
+                "qty": 0, "late_qty": 0, "watch": watch}
 
-    shortfall = sum(w["short"] for w in p["weekly"])
-    qty = math.ceil(shortfall / lot_size - 1e-9) * lot_size
+    arrival = as_of + total_lead
+    reachable = [w for w in p["weekly"] if w["short"] > 0 and w["week"] + timedelta(days=6) >= arrival]
+    late_qty = sum(w["short"] for w in p["weekly"] if w["short"] > 0 and w["week"] + timedelta(days=6) < arrival)
+    late_qty = round(late_qty, DECIMALS[unit])
+    urgent = late_qty > 0
+
+    if not reachable:
+        return {"action": "LATE", "urgent": urgent, "need_date": need, "order_by": need - total_lead,
+                "qty": 0, "late_qty": late_qty, "watch": watch}
+
+    first_reachable = reachable[0]["week"]
+    qty = math.ceil(sum(w["short"] for w in reachable) / lot_size - 1e-9) * lot_size
     qty = round(qty, DECIMALS[unit])
-    order_by = need - total_lead
+    order_by = first_reachable - total_lead
     action = "ORDER_NOW" if order_by < as_of + timedelta(weeks=CYCLE_WEEKS) else "NOT_YET"
-    urgent = need < as_of + total_lead
     return {"action": action, "urgent": urgent, "need_date": need, "order_by": order_by,
-            "qty": qty, "watch": watch}
+            "qty": qty, "late_qty": late_qty, "watch": watch}
 
 
 def load_tentative_demand(conn, mat, as_of):
@@ -573,7 +601,7 @@ if __name__ == "__main__":
             continue
         note = " (shelf-life capped)" if r["shelf_capped"] else ""
         print(f"  {mat}  {names[mat]:<28} {r['action']:<10} {'YES' if r['urgent'] else '':<7} "
-              f"{r['order_type']:<8} {r['qty']:>9} {i['unit']:<2} {str(r['need_date']):<11} "
+              f"{r['order_type'] or '-':<8} {r['qty']:>9} {i['unit']:<2} {str(r['need_date']):<11} "
               f"{str(r['order_by']):<11}{note}")
     conn.close()
     print("  " + ", ".join(f"{k} {v}" for k, v in sorted(summary.items())))
@@ -593,9 +621,10 @@ if __name__ == "__main__":
         r = recommend_custom(lots, confirmed, tentative, weeks, as_of, i["lead_time_days"],
                              i["qc_hold_days"], i["lot_size"], i["unit"])
         line = f"  {as_of}  {mat}  {names[mat]:<24} {r['action']:<9}"
-        if r["action"] != "NO_ORDER":
-            line += (f" qty {r['qty']} {i['unit']}, needed {r['need_date']}, order by {r['order_by']}"
-                     + ("  LATE + URGENT" if r["urgent"] else ""))
+        if r["action"] in ("ORDER_NOW", "NOT_YET"):
+            line += f" qty {r['qty']} {i['unit']}, needed {r['need_date']}, order by {r['order_by']}"
+        if r["urgent"]:
+            line += f"  URGENT: {r['late_qty']:g} {i['unit']} needed {r['need_date']}, too late for a normal order"
         print(line)
         if r["watch"]:
             w = r["watch"]

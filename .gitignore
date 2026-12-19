@@ -219,6 +219,4 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 data/*.db
-git add .
-git commit -m "Add suppliers and materials master data (placeholder numbers)"
-git push
+output/

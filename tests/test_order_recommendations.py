@@ -74,13 +74,28 @@ def test_quantity_is_rounded_up_to_full_lots():
     assert r["qty"] % 40 == 0
 
 
-def test_quantity_keeps_stock_above_safety_stock_for_the_window():
+def test_quantity_keeps_stock_above_safety_stock_from_arrival_to_next_cycle():
+    # Order-up-to: the order arrives after the lead time (14 weeks) and must keep
+    # stock at or above safety stock for the 4 weeks after it arrives.
     p, r = recommend([stock(200)], flat(10), ss=50, lead_days=98)
-    # Add the recommended order on the need date and project again
-    lots = [stock(200), {"qty": r["qty"], "usable_from": r["need_date"], "expiry": None}]
+    arrival = START + timedelta(days=98)
+    lots = [stock(200), {"qty": r["qty"], "usable_from": arrival, "expiry": None}]
     p2 = project_stock(lots, flat(10), WEEKS, 50)
-    window = [w for w in p2["weekly"] if r["need_date"] <= w["week"] < r["need_date"] + timedelta(weeks=4)]
-    assert all(w["end"] >= 50 for w in window)
+    window = [w for w in p2["weekly"] if arrival <= w["week"] < arrival + timedelta(weeks=4)]
+    assert window and all(w["end"] >= 50 for w in window)
+
+
+def test_stock_running_out_before_arrival_is_still_made_up_after():
+    # 30 on hand, 10 a week, 8-week lead: weeks 4-8 are short (lost), but after
+    # arrival the order must still restore safety stock for 4 weeks
+    p, r = recommend([stock(30)], flat(10), ss=50, lead_days=56)
+    assert r["qty"] >= 50 + 4 * 10 - 10
+
+
+def test_no_gap_after_arrival_means_not_yet():
+    # Below SS only after the next cycle's order could arrive -> wait
+    _, r = recommend([stock(300)], flat(10), ss=50, lead_days=28)
+    assert r["action"] == "NOT_YET" and r["qty"] == 0
 
 
 def test_shelf_life_caps_the_order_size():

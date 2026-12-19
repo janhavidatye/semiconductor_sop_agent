@@ -56,9 +56,16 @@ def test_order_by_after_next_cycle_means_not_yet():
 
 
 def test_needed_before_an_order_can_arrive_is_late_and_urgent():
-    # Needed in week 3, 16-week lead time
+    # Needed in week 3, 16-week lead time: a normal order cannot help
     r = custom([], {wk(3): 400}, lead_days=112, lot_size=25)
-    assert r["action"] == "ORDER_NOW" and r["urgent"]
+    assert r["action"] == "LATE" and r["urgent"]
+    assert r["qty"] == 0 and r["late_qty"] == 400
+
+
+def test_only_reachable_demand_is_bought():
+    # 100 needed in week 3 (too late) and 50 in week 20 (reachable), 16-week lead
+    r = custom([], {wk(3): 100, wk(20): 50}, lead_days=112, lot_size=25)
+    assert r["late_qty"] == 100 and r["qty"] == 50 and r["urgent"]
 
 
 def test_tentative_demand_is_watched_not_bought():
@@ -95,4 +102,4 @@ def test_project_data_soi_surprise():
     conn.close()
 
     assert june["action"] == "NO_ORDER" and june["watch"]["qty"] == 400
-    assert july["action"] == "ORDER_NOW" and july["urgent"] and july["qty"] == 400
+    assert july["action"] == "LATE" and july["urgent"] and july["late_qty"] == 400
