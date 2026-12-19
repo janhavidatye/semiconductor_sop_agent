@@ -70,6 +70,15 @@ Rule 6: order recommendations (REGULAR and SPIKE orders)
   Type:     SPIKE if a fab event (incl. the ramp) falls in that window, or the
            supplier's effective tier went up in the last 30 days; else REGULAR.
 
+Rule 7: custom-item buying (photomasks, SOI wafers; no safety stock)
+  Buy only for CONFIRMED demand (forecast lines at 70%+ confidence):
+    need date = first week a confirmed need is not covered by stock or open orders
+    quantity  = total uncovered confirmed demand in the next 26 weeks, rounded UP to lots
+    timing    = same as Rule 6 (ORDER_NOW before the next cycle, else NOT_YET)
+    LATE      = needed before an order placed today could arrive -> URGENT
+  Lines below 70% are NOT bought: they go on a WATCH list with a "decide by"
+  date (the last day an order could still arrive in time).
+
 Run to see the current results:
   python src/rules.py
 """
@@ -326,6 +335,48 @@ def recommend_order(projection, safety_stock, as_of, lead_time_days, qc_hold_day
             "shelf_warning": shelf_warning}
 
 
+# ---------- Rule 7: custom-item buying ----------
+def recommend_custom(lots, confirmed_demand, tentative_demand, weeks, as_of,
+                     lead_time_days, qc_hold_days, lot_size, unit):
+    """
+    confirmed_demand: {week: qty} at 70%+ confidence; tentative_demand: {week: qty} below 70%
+    Returns {"action", "urgent", "need_date", "order_by", "qty", "watch"}.
+    watch = None, or {"first_week", "qty", "decide_by"} for tentative demand.
+    """
+    total_lead = timedelta(days=lead_time_days + (qc_hold_days or 0))
+    p = project_stock(lots, confirmed_demand, weeks, safety_stock=0)
+    need = p["first_stockout"]
+
+    watch = None
+    tentative = {w: q for w, q in tentative_demand.items() if q > 0 and w in set(weeks)}
+    if tentative:
+        first = min(tentative)
+        watch = {"first_week": first, "qty": sum(tentative.values()), "decide_by": first - total_lead}
+
+    if need is None:
+        return {"action": "NO_ORDER", "urgent": False, "need_date": None, "order_by": None,
+                "qty": 0, "watch": watch}
+
+    shortfall = sum(w["short"] for w in p["weekly"])
+    qty = math.ceil(shortfall / lot_size - 1e-9) * lot_size
+    qty = round(qty, DECIMALS[unit])
+    order_by = need - total_lead
+    action = "ORDER_NOW" if order_by < as_of + timedelta(weeks=CYCLE_WEEKS) else "NOT_YET"
+    urgent = need < as_of + total_lead
+    return {"action": action, "urgent": urgent, "need_date": need, "order_by": order_by,
+            "qty": qty, "watch": watch}
+
+
+def load_tentative_demand(conn, mat, as_of):
+    """Forecast lines below CUSTOM_MIN_CONFIDENCE from the latest run on or before `as_of`."""
+    run = conn.execute("SELECT MAX(forecast_date) FROM demand_forecast WHERE forecast_date <= ?;",
+                       (as_of.isoformat(),)).fetchone()[0]
+    return {date.fromisoformat(w): q for w, q in conn.execute(
+        "SELECT week_start_date, consensus_forecast FROM demand_forecast "
+        "WHERE forecast_date = ? AND material_id = ? AND confidence_pct < ?;",
+        (run, mat, CUSTOM_MIN_CONFIDENCE))}
+
+
 def load_spike_flags(conn, mat, supplier_id, demand_type, need_date, as_of, start_tiers, tier_changes):
     """(event_in_window, tier_went_up) for one material, as seen on `as_of`."""
     if need_date is None:
@@ -526,3 +577,29 @@ if __name__ == "__main__":
               f"{str(r['order_by']):<11}{note}")
     conn.close()
     print("  " + ", ".join(f"{k} {v}" for k, v in sorted(summary.items())))
+    print("  (Custom items are handled by Rule 7)")
+
+    # Rule 7
+    conn = sqlite3.connect(DB_PATH)
+    print("\nCustom-item buying (Rule 7):")
+    print("  Note: every date below uses the January stock and orders; the simulation")
+    print("  will update them month by month.\n")
+    checks = [("FC-008", SIM_START), ("FC-004", SIM_START), ("FC-004", date(2027, 6, 7)),
+              ("FC-004", date(2027, 7, 5))]
+    for mat, as_of in checks:
+        i = info[mat]
+        lots, confirmed, weeks = load_projection_inputs(conn, mat, i, as_of)
+        tentative = load_tentative_demand(conn, mat, as_of)
+        r = recommend_custom(lots, confirmed, tentative, weeks, as_of, i["lead_time_days"],
+                             i["qc_hold_days"], i["lot_size"], i["unit"])
+        line = f"  {as_of}  {mat}  {names[mat]:<24} {r['action']:<9}"
+        if r["action"] != "NO_ORDER":
+            line += (f" qty {r['qty']} {i['unit']}, needed {r['need_date']}, order by {r['order_by']}"
+                     + ("  LATE + URGENT" if r["urgent"] else ""))
+        print(line)
+        if r["watch"]:
+            w = r["watch"]
+            passed = " (already passed)" if w["decide_by"] < as_of else ""
+            print(f"  {'':<10}  WATCH: {w['qty']:g} {i['unit']} tentative from {w['first_week']}, "
+                  f"decide by {w['decide_by']}{passed}")
+    conn.close()
